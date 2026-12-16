@@ -34,6 +34,15 @@ services:
       # public client id/secret (zero-config public links).
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
+      # Playlist/album rate-limit-safe pacing configuration.
+      PLAYLIST_MIN_DELAY: ${PLAYLIST_MIN_DELAY:-4.0}
+      PLAYLIST_MAX_DELAY: ${PLAYLIST_MAX_DELAY:-10.0}
+      PLAYLIST_COOLDOWN_EVERY: ${PLAYLIST_COOLDOWN_EVERY:-10}
+      PLAYLIST_COOLDOWN_MIN: ${PLAYLIST_COOLDOWN_MIN:-20.0}
+      PLAYLIST_COOLDOWN_MAX: ${PLAYLIST_COOLDOWN_MAX:-35.0}
+      PLAYLIST_BACKOFF_BASE: ${PLAYLIST_BACKOFF_BASE:-30.0}
+      PLAYLIST_MAX_RETRIES: ${PLAYLIST_MAX_RETRIES:-2}
+      PLAYLIST_CIRCUIT_BREAKER: ${PLAYLIST_CIRCUIT_BREAKER:-2}
       # Run the app as this uid/gid so new files in /music get the right
       # ownership on the host.
       PUID: ${PUID:-1000}

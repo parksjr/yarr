@@ -6,21 +6,29 @@ folder structure. Runs as a Docker container next to your other home-lab apps.
 
 ## What it does
 
-1. Downloads audio from a single YouTube video with `yt-dlp`, or from a Spotify
-   track, album, or playlist with `spotDL`.
+1. Downloads audio from YouTube videos/playlists with `yt-dlp`, or from Spotify
+   tracks, albums, or playlists with `spotDL`.
 2. Converts it to MP3 with `ffmpeg` (default 192 kbps).
 3. Embeds the cover art and any metadata the source provides.
-4. Shows you the result so you can fix artist, title, album, year, genre, and
-   track number before saving.
-5. Saves the files into your mounted music library. The Artist and Album fields
-   become the folder names, so typing an existing artist/album reuses that
-   folder and typing a new one creates it.
+4. Shows you the result so you can fix artist, title, album, album artist, year,
+   genre, and track number before saving.
+5. Saves the files into your mounted music library using `Album Artist` (or
+   `Artist` when blank) and `Album` as folder names, so typing an existing
+   artist/album reuses that folder and compilation playlists can group cleanly
+   under `Various Artists/<Playlist Name>/`.
 6. If a YouTube video has chapters (for example a long mix where the uploader
    marked the start of each song), yarr detects them and lets you split the
    audio into one MP3 per chapter. You can step through each track's metadata
    form and fix it before saving all of them in one go.
-7. For a Spotify album or playlist, yarr downloads every track and shows a track
-   list so you can review and edit each song before saving them all.
+7. For a YouTube playlist, Spotify playlist, or Spotify album, yarr runs a
+   two-step flow: first resolving metadata and scanning your library for
+   duplicates (**In library** badges, unchecked by default), then downloading
+   selected tracks serially with randomized delays, periodic cooldowns, backoff
+   retries, pause/resume, and a stage-first review with reversible **Treat as
+   compilation** mode and partial saves.
+8. For hybrid YouTube links (`watch?v=...&list=...`) that point to a real
+   playlist (ignoring auto-generated Mixes), yarr downloads the single video
+   first and offers a **Load full playlist instead** banner.
 
 ## Default port
 
@@ -53,6 +61,12 @@ adjust anything, and click **Save to library**. The file lands under
 | `PUID` / `PGID` | `1000` / `1000` | UID/GID used inside the container so files written to the library are owned by you on the host. |
 | `TZ` | `UTC` | Timezone for logs. |
 | `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | *(empty)* | Optional Spotify API credentials. Leave empty to use spotDL's bundled public credentials (public links work with zero config). |
+| `PLAYLIST_MIN_DELAY` / `PLAYLIST_MAX_DELAY` | `4.0` / `10.0` | Randomized delay window (seconds) between playlist tracks. |
+| `PLAYLIST_COOLDOWN_EVERY` | `10` | Take a longer breather after this many tracks. |
+| `PLAYLIST_COOLDOWN_MIN` / `PLAYLIST_COOLDOWN_MAX` | `20.0` / `35.0` | Randomized breather duration (seconds). |
+| `PLAYLIST_BACKOFF_BASE` | `30.0` | Base exponential backoff (seconds) on 429/403/bot-check errors. |
+| `PLAYLIST_MAX_RETRIES` | `2` | Maximum rate-limit retries per playlist track. |
+| `PLAYLIST_CIRCUIT_BREAKER` | `2` | Pause remaining tracks after this many consecutive rate-limit failures. |
 
 ## Install on the home lab
 
@@ -99,9 +113,10 @@ To build from source instead, clone the repo and use the included
 
 ## Notes and limits
 
-- One YouTube video at a time. YouTube playlists are rejected on purpose; paste
-  a single video URL. Spotify albums and playlists ARE supported: every track is
-  downloaded and shown in an editable track list.
+- YouTube playlists, Spotify playlists, and Spotify albums use the two-step
+  preview + paced download flow (one download at a time across the process to
+  reduce 429/403 rate limits). Reloading the browser tab automatically
+  reattaches to an active, paused, or ready playlist job.
 - Spotify uses `spotDL` with its bundled public client id/secret by default, so
   public track/album/playlist links work with zero configuration. Private or
   region-restricted links may need your own Spotify app credentials

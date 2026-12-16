@@ -8,16 +8,18 @@ framework, no build step). Runs as a Docker container; default port 7734.
 
 ## Where things live
 
-- app/main.py — FastAPI routes and job orchestration (fetch / preview / save)
-- app/source.py — source detection + routing (YouTube / Spotify)
-- app/youtube.py — yt-dlp download (audio -> MP3 + thumbnail)
-- app/spotify.py — spotDL download (Spotify track/album/playlist -> tagged MP3s)
+- app/main.py — FastAPI routes and job orchestration (fetch / playlist / preview / save)
+- app/source.py — source detection, URL classification, and routing (YouTube / Spotify)
+- app/youtube.py — yt-dlp download + metadata-only playlist resolver + single-track helper
+- app/spotify.py — spotDL download + metadata-only collection resolver + single-track helper
+- app/pacing.py — process-wide serial download lock, jitter/breather pacing, backoff, circuit breaker
 - app/chapters.py — chapter normalization + ffmpeg stream-copy split
 - app/metadata.py — mutagen ID3 tag read/write + artist/title guessing
-- app/library.py — destination path building + file placement
-- app/jobs.py — in-memory Job / JobStore (cancel flag, staging cleanup)
+- app/library.py — album_artist-aware destination path building, placement, and duplicate scanner
+- app/jobs.py — in-memory Job / PlaylistTrack / JobStore (active recovery, pause/cancel, cleanup)
 - app/abort.py — cooperative abort signal for yt-dlp / spotDL downloads
 - app/static/ — index.html, app.js, style.css (served as-is)
+- docs/playlist-support.md — architecture & requirements for two-step paced playlists
 - Dockerfile, docker-compose.yml (local build), requirements.txt, entrypoint.sh
 - .github/workflows/docker-publish.yml — multi-arch GHCR publish on push to main
 
@@ -63,9 +65,18 @@ gitignored for scratch saves.
   ``yt_dlp_args``: it is a CLI string that spotDL runs through shlex.
 - save_many and batch/save move files one at a time (validated up front). A
   mid-way failure can leave a partial save; it is not atomic.
-- Frontend is stateful vanilla JS in app.js. Single / split / batch modes share
-  one metadata form, so keep field IDs stable (f-artist, f-title, ...) and the
-  sharedFieldMap mapping in sync when adding a field.
+- Frontend is stateful vanilla JS in app.js. Single / split / tracks / playlist
+  modes share one metadata form, so keep field IDs stable (f-artist, f-title,
+  ...) and the sharedFieldMap mapping in sync when adding a field.
+- Route ordering in app/main.py: `/api/jobs/active` MUST stay declared before
+  `/api/jobs/{job_id}` so FastAPI does not match `"active"` as a `job_id`.
+- Library placement: `app/library.py` (`build_path`) prefers `album_artist`
+  over `artist` for the top-level directory so compilation playlists can group
+  under `Various Artists/<Playlist Name>/`.
+- Pacing lock: `app/pacing.py` (`DOWNLOAD_LOCK`) serializes audio downloads
+  across both YouTube and Spotify and across concurrent tabs; `spotify.py`
+  also wraps `audio_base.YoutubeDL` to surface raw yt-dlp 429/403/bot-check
+  exceptions that spotDL otherwise swallows.
 
 ## Validate before committing
 
