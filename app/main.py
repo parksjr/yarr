@@ -70,6 +70,8 @@ def _info_subset(info: dict) -> dict:
         for k in ("id", "title", "uploader", "channel", "webpage_url", "duration", "thumbnail")
     }
     subset["source"] = info.get("source")
+    if info.get("playlist_url"):
+        subset["playlist_url"] = info["playlist_url"]
     # Spotify-only keys must not leak onto YouTube jobs (keeps the pre-change
     # YouTube payload exactly as before).
     if info.get("source") == "spotify":
@@ -88,10 +90,13 @@ def _run_fetch(job_id: str, url: str) -> None:
     try:
         if job.cancel_event.is_set():
             raise jobs.JobCancelled()
-        src = source.detect(url)
+        clf = source.classify(url)
+        src = clf.source
         job.source = src
         job.stage = f"Contacting {_SOURCE_LABELS.get(src, src)}"
         result = source.fetch(job, url, staging, config.AUDIO_QUALITY)
+        if clf.playlist_url:
+            result.info["playlist_url"] = clf.playlist_url
         job.info = _info_subset(result.info)
         if result.tracks:
             # Spotify: metadata comes from the Song objects, not from re-reading
