@@ -99,7 +99,7 @@ def _download_multiple_songs(downloader, live_tasks, songs):
 
 
 @contextlib.contextmanager
-def _ytdlp_abort_hook(cancel):
+def _ytdlp_abort_hook(cancel, captured_errors: Optional[list[str]] = None):
     """Make every ``YoutubeDL`` spotDL creates install ``cancel`` as a hook.
 
     spotDL's audio providers build their ``YoutubeDL`` objects on the fly, so
@@ -107,6 +107,10 @@ def _ytdlp_abort_hook(cancel):
     ``YoutubeDL`` name is patched for the duration of the fetch and restored
     afterwards. Only one fetch patches at a time (guarded by a lock), so
     concurrent Spotify fetches cannot see each other's hook.
+
+    When ``captured_errors`` is supplied, raw yt-dlp exceptions (such as HTTP
+    429 / 403 / bot-check messages that spotDL otherwise swallows) are recorded
+    before re-raising.
     """
     with _patch_lock:
         from spotdl.providers.audio import base as audio_base
@@ -117,6 +121,22 @@ def _ytdlp_abort_hook(cancel):
             def __init__(self, params=None, *args, **kwargs):
                 super().__init__(params, *args, **kwargs)
                 self.add_progress_hook(cancel)
+
+            def extract_info(self, *args, **kwargs):
+                try:
+                    return super().extract_info(*args, **kwargs)
+                except Exception as exc:
+                    if captured_errors is not None:
+                        captured_errors.append(str(exc))
+                    raise
+
+            def download(self, *args, **kwargs):
+                try:
+                    return super().download(*args, **kwargs)
+                except Exception as exc:
+                    if captured_errors is not None:
+                        captured_errors.append(str(exc))
+                    raise
 
         audio_base.YoutubeDL = AbortableYoutubeDL
         try:
@@ -354,6 +374,89 @@ def resolve_collection(
     return collection_title, collection_type, tracks
 
 
+def download_track(
+    job: Job,
+    track: PlaylistTrack,
+    track_staging_dir: Path,
+    quality: str = "192",
+) -> tuple[str, dict]:
+    """Download one Spotify playlist/album track into ``track_staging_dir``."""
+    track_staging_dir.mkdir(parents=True, exist_ok=True)
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+    cancel = abort.armed_abort(job.cancel_event, "spotify track download aborted")
+    client_id, client_secret = _get_spotify_credentials()
+    try:
+        _ensure_spotify_client(client_id, client_secret)
+    except Exception as exc:
+        raise RuntimeError(f"Could not start the Spotify downloader: {exc}") from exc
+
+    song = track.song
+    if song is None:
+        if not track.url:
+            raise RuntimeError("Missing Spotify track URL.")
+        songs = parse_query(
+            [track.url],
+            threads=1,
+            playlist_numbering=False,
+            playlist_retain_track_cover=True,
+        )
+        if not songs:
+            raise RuntimeError(f"Could not look up Spotify track: {track.title or track.url}")
+        song = songs[0]
+        track.song = song
+
+    settings = {
+        "simple_tui": True,
+        "output": str(track_staging_dir / "{track-number} - {artists} - {title}.{output-ext}"),
+        "format": "mp3",
+        "bitrate": f"{quality}k",
+        "threads": 1,
+        "print_errors": True,
+        "playlist_numbering": False,
+        "playlist_retain_track_cover": True,
+        "max_filename_length": 200,
+        "overwrite": "skip",
+        "lyrics_providers": [],
+    }
+    cookie_file = _copy_cookies(track_staging_dir)
+    if cookie_file:
+        settings["cookie_file"] = cookie_file
+
+    downloader = Downloader(settings=settings)
+    live_tasks: set = set()
+    downloader.progress_handler.update_callback = _progress_callback(
+        job, cancel, lambda: _cancel_tasks(downloader, live_tasks)
+    )
+    downloader.download_multiple_songs = functools.partial(
+        _download_multiple_songs, downloader, live_tasks
+    )
+    captured_errors: list[str] = []
+    try:
+        with _ytdlp_abort_hook(cancel, captured_errors=captured_errors):
+            results = downloader.download_multiple_songs([song])
+    except JobAborted as exc:
+        raise JobCancelled() from exc
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        if job.cancel_event.is_set():
+            raise JobCancelled() from exc
+        detail = "; ".join(captured_errors) or str(exc)
+        raise RuntimeError(detail) from exc
+
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+
+    for _, path in results or []:
+        if path is not None and Path(path).exists():
+            return str(path), _song_metadata(song)
+
+    spotdl_errors = _clean_spotdl_errors(getattr(downloader, "errors", None))
+    detail = "; ".join(captured_errors or spotdl_errors)
+    raise RuntimeError(detail or f"Could not download {track.title or 'Spotify track'}.")
+
+
 def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192") -> FetchResult:
     staging_dir.mkdir(parents=True, exist_ok=True)
     cancel = abort.armed_abort(job.cancel_event, "spotify fetch aborted")
@@ -365,7 +468,7 @@ def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192") -> FetchR
         "output": str(staging_dir / "{track-number} - {artists} - {title}.{output-ext}"),
         "format": "mp3",
         "bitrate": f"{quality}k",
-        "threads": 2,
+        "threads": 1,
         "print_errors": True,
         "playlist_numbering": True,
         "playlist_retain_track_cover": True,
@@ -431,9 +534,12 @@ def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192") -> FetchR
     downloader.download_multiple_songs = functools.partial(
         _download_multiple_songs, downloader, live_tasks
     )
+    from app import pacing
+
     try:
-        with _ytdlp_abort_hook(cancel):
-            results = downloader.download_multiple_songs(songs)
+        with pacing.acquire_download_slot(pacing.DOWNLOAD_LOCK, job.cancel_event):
+            with _ytdlp_abort_hook(cancel):
+                results = downloader.download_multiple_songs(songs)
     except JobAborted as exc:
         raise JobCancelled() from exc
     except JobCancelled:

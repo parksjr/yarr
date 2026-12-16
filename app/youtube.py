@@ -203,6 +203,68 @@ def resolve_playlist(
     return collection_title, tracks
 
 
+def _track_progress_hook(job: Job, cancel, track: PlaylistTrack, data: dict) -> None:
+    cancel()
+    status = data.get("status")
+    if status == "downloading":
+        job.stage = f"Downloading {track.title or 'track'}"
+    elif status == "finished":
+        job.stage = f"Converting {track.title or 'track'} to MP3"
+
+
+def download_track(
+    job: Job,
+    track: PlaylistTrack,
+    track_staging_dir: Path,
+    quality: str = "192",
+) -> tuple[str, dict]:
+    """Download a single YouTube playlist track into ``track_staging_dir``."""
+    track_staging_dir.mkdir(parents=True, exist_ok=True)
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+    cancel = abort.armed_abort(job.cancel_event, "youtube track download aborted")
+    opts = {
+        "format": "bestaudio/best",
+        "outtmpl": str(track_staging_dir / "%(id)s.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "nocheckcertificate": True,
+        "writethumbnail": True,
+        "retries": 2,
+        "fragment_retries": 2,
+        "progress_hooks": [cancel, lambda d: _track_progress_hook(job, cancel, track, d)],
+        "postprocessor_hooks": [lambda d: _postprocessor_hook(cancel)],
+        "postprocessors": [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(quality)},
+            {"key": "FFmpegMetadata"},
+            {"key": "EmbedThumbnail"},
+        ],
+    }
+    _apply_ytdlp_env_opts(opts, track_staging_dir)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(track.url, download=True)
+    except (JobAborted, JobCancelled) as exc:
+        raise JobCancelled() from exc
+    except DownloadError as exc:
+        if job.cancel_event.is_set():
+            raise JobCancelled() from exc
+        raise RuntimeError(str(exc)) from exc
+
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+    if not info:
+        raise RuntimeError("Could not download that track from YouTube.")
+    mp3 = _find_mp3(track_staging_dir)
+    if mp3 is None:
+        raise RuntimeError("The download finished but no MP3 file was produced.")
+    meta = metadata.read_tags(mp3, info)
+    if meta.get("track") is None and track.track_number:
+        meta["track"] = track.track_number
+    return mp3, meta
+
+
 def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192"):
     staging_dir.mkdir(parents=True, exist_ok=True)
     cancel = abort.armed_abort(job.cancel_event, "youtube fetch aborted")
@@ -230,9 +292,12 @@ def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192"):
     _apply_ytdlp_env_opts(opts, staging_dir)
     if job.cancel_event.is_set():
         raise JobCancelled()
+    from app import pacing
+
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        with pacing.acquire_download_slot(pacing.DOWNLOAD_LOCK, job.cancel_event):
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
     except (JobAborted, JobCancelled) as exc:
         # The hook stop signal: yt-dlp reports the exception the hook raised.
         raise JobCancelled() from exc
