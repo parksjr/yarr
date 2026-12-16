@@ -26,9 +26,54 @@
       <div id="progress" class="progress hidden">
         <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
         <div class="progress-row">
-          <p id="progress-text" class="progress-text">Working…</p>
+          <p id="progress-text" class="progress-text" aria-live="polite">Working…</p>
           <button id="cancel-button" type="button" class="danger">Cancel</button>
         </div>
+      </div>
+    </section>
+
+    <section class="card hidden" id="playlist-card">
+      <div class="pl-header">
+        <div>
+          <div class="pl-badges">
+            <span id="pl-source-badge" class="source-badge hidden"></span>
+            <span id="pl-type-badge" class="pl-type-badge"></span>
+          </div>
+          <h2 id="pl-title">Playlist</h2>
+          <p id="pl-summary" class="pl-summary"></p>
+        </div>
+      </div>
+
+      <div id="pl-preview-section" class="hidden">
+        <div class="pl-toolbar">
+          <button id="pl-select-all" type="button" class="secondary">Select all</button>
+          <button id="pl-select-missing" type="button" class="secondary">Select missing</button>
+          <button id="pl-select-none" type="button" class="secondary">Select none</button>
+        </div>
+        <div id="pl-large-warning" class="pl-warning hidden" role="status">
+          More than 50 tracks selected. Downloads run one at a time with randomized delays and periodic cooldowns to avoid rate limits.
+        </div>
+        <div class="actions pl-preview-actions">
+          <button id="pl-start-button" type="button">Download 0 selected</button>
+          <button id="pl-cancel-preview-button" type="button" class="secondary">Cancel</button>
+        </div>
+        <ul id="pl-preview-list" class="pl-list"></ul>
+      </div>
+
+      <div id="pl-download-section" class="hidden">
+        <div class="progress-bar"><div id="pl-progress-fill" class="progress-fill"></div></div>
+        <div class="progress-row">
+          <p id="pl-progress-text" class="progress-text" aria-live="polite">Downloading…</p>
+          <span id="pl-cooldown-badge" class="pl-cooldown-badge hidden"></span>
+        </div>
+        <div id="pl-pause-banner" class="pl-pause-banner hidden" role="status"></div>
+        <div class="actions pl-download-actions">
+          <button id="pl-pause-button" type="button" class="secondary">Pause &amp; keep completed</button>
+          <button id="pl-resume-button" type="button" class="hidden">Resume remaining</button>
+          <button id="pl-retry-failed-button" type="button" class="secondary hidden">Retry failed</button>
+          <button id="pl-cancel-button" type="button" class="danger">Cancel &amp; discard</button>
+        </div>
+        <ul id="pl-status-list" class="pl-list"></ul>
       </div>
     </section>
 
@@ -46,6 +91,15 @@
 
     <section class="card hidden" id="result-card">
       <div id="source-badge" class="source-badge hidden"></div>
+      <div id="hybrid-playlist-banner" class="chapters-card hidden">
+        <div class="chapters-info">
+          <span class="chapters-badge">♫ Playlist link detected</span>
+          <p id="hybrid-playlist-text" class="chapters-text">This video is inside a YouTube playlist. Save just this song, or load the full playlist instead.</p>
+        </div>
+        <div class="chapters-actions">
+          <button id="load-full-playlist-button" type="button">Load full playlist instead</button>
+        </div>
+      </div>
       <div id="chapters-card" class="chapters-card hidden">
         <div class="chapters-info">
           <span class="chapters-badge">♫ Chapters</span>
@@ -74,6 +128,14 @@
             <div class="wizard-tools">
               <button id="back-single" type="button" class="secondary">Back to one track</button>
             </div>
+          </div>
+          <div id="playlist-review-section" class="playlist-review-section hidden">
+            <div class="pl-review-toolbar">
+              <button id="compilation-toggle-button" type="button" class="secondary" aria-pressed="false">Treat as compilation</button>
+              <button id="pl-review-retry-failed" type="button" class="secondary hidden">Retry failed</button>
+              <span id="pl-review-count" class="pl-review-count"></span>
+            </div>
+            <ul id="playlist-track-list" class="pl-review-list"></ul>
           </div>
           <h2 id="form-heading">Check the metadata</h2>
           <div class="grid">
@@ -121,11 +183,12 @@
       </div>
 
       <div id="save-error" class="error hidden" role="alert"></div>
-      <div class="card hidden" id="saved-card">
-        <h2 id="saved-heading">Saved</h2>
-        <ul id="saved-list" class="saved-list"></ul>
-      </div>
       <div id="save-success" class="success hidden" role="status"></div>
+    </section>
+
+    <section class="card hidden" id="saved-card">
+      <h2 id="saved-heading">Saved</h2>
+      <ul id="saved-list" class="saved-list"></ul>
     </section>
   </main>
 
