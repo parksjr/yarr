@@ -83,6 +83,10 @@ yarr is its own git repo under yarr/, so scope git and code edits to yarr/
 and never git init the parent. The parent also holds a
 www.youtube.com_cookies.txt that yarr's local .env may reference.
 
+### Git & Beads Profile
+
+This repository opts into the **team-maintainer** profile for git and Beads (`agent.profile: team-maintainer`, `no-git-ops: false`). Agents may close beads, run validation checks, commit changes, run `bd dolt push`, and run `git push` without waiting for separate confirmation unless a current user instruction says otherwise.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->
 ## Beads Issue Tracker
 
