@@ -84,6 +84,8 @@ def classify_error(exc_or_msg) -> RateLimitMatch:
         or "not a bot" in lower
     ):
         return RateLimitMatch(True, retry_after, "YouTube bot check")
+    if "page needs to be reloaded" in lower:
+        return RateLimitMatch(True, retry_after, "YouTube block (page reload required)")
     if _HTTP_403_RE.search(lower) or "forbidden" in lower:
         return RateLimitMatch(True, retry_after, "HTTP 403 Forbidden")
     if "rate limit" in lower or "rate-limit" in lower or "ratelimit" in lower or "throttl" in lower:
