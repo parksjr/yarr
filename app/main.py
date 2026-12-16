@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import chapters, config, jobs, library, metadata, source
+from app import chapters, config, jobs, library, metadata, pacing, source, youtube
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -45,6 +45,23 @@ class SaveRequest(BaseModel):
 
 class SaveManyRequest(BaseModel):
     tracks: list[SaveRequest]
+
+
+class IndexedSaveTrack(SaveRequest):
+    index: int | None = None
+
+
+class SaveTracksRequest(BaseModel):
+    tracks: list[IndexedSaveTrack]
+
+
+class StartPlaylistRequest(BaseModel):
+    track_indices: list[int] | None = None
+
+
+class ResumePlaylistRequest(BaseModel):
+    retry_failed: bool = False
+    track_indices: list[int] | None = None
 
 
 class BatchTrackRequest(SaveRequest):
@@ -145,6 +162,98 @@ def _run_fetch(job_id: str, url: str) -> None:
         job.clean_staging()
 
 
+def _run_resolve_playlist(job_id: str, url: str, clf: source.UrlClassification) -> None:
+    job = store.get(job_id)
+    if job is None:
+        return
+    job.status = "resolving"
+    staging = config.STAGING_PATH / job_id
+    try:
+        if job.cancel_event.is_set():
+            raise jobs.JobCancelled()
+        if clf.source == "youtube":
+            collection_title, tracks = youtube.resolve_playlist(job, url, staging)
+            collection_type = "playlist"
+        elif clf.source == "spotify":
+            from app import spotify
+
+            collection_title, collection_type, tracks = spotify.resolve_collection(job, url)
+        else:
+            raise ValueError(f"Unsupported source: {clf.source}")
+
+        if job.cancel_event.is_set():
+            raise jobs.JobCancelled()
+
+        job.collection_title = collection_title
+        job.collection_type = collection_type
+        job.playlist_tracks = tracks
+        job.staging_dir = str(staging)
+        job.info = {
+            "title": collection_title,
+            "source": clf.source,
+            "type": collection_type,
+            "count": len(tracks),
+        }
+        job.progress = 1.0
+        job.stage = "Preview ready"
+        job.status = "preview"
+    except jobs.JobCancelled:
+        if job.status != "cancelled":
+            job.status = "cancelled"
+            job.stage = "Cancelled"
+            job.error = "Cancelled by you."
+            job.progress = 0.0
+        job.clear_result()
+        job.clean_staging()
+    except Exception as exc:
+        if job.status == "cancelled":
+            job.clean_staging()
+            return
+        job.status = "error"
+        job.stage = "Failed"
+        job.error = str(exc)
+        job.clean_staging()
+
+
+def _run_playlist_download(job_id: str, track_indices: list[int]) -> None:
+    job = store.get(job_id)
+    if job is None:
+        return
+    staging = Path(job.staging_dir or (config.STAGING_PATH / job_id))
+    job.staging_dir = str(staging)
+    try:
+        if job.cancel_event.is_set():
+            raise jobs.JobCancelled()
+        if job.source == "youtube":
+            def download_fn(j, tr, track_dir):
+                return youtube.download_track(j, tr, track_dir, config.AUDIO_QUALITY)
+        elif job.source == "spotify":
+            from app import spotify
+
+            def download_fn(j, tr, track_dir):
+                return spotify.download_track(j, tr, track_dir, config.AUDIO_QUALITY)
+        else:
+            raise ValueError(f"Unsupported source: {job.source}")
+
+        pacing.run_paced_downloads(job, track_indices, download_fn, staging)
+    except jobs.JobCancelled:
+        if job.status != "cancelled":
+            job.status = "cancelled"
+            job.stage = "Cancelled"
+            job.error = "Cancelled by you."
+            job.progress = 0.0
+        job.clear_result()
+        job.clean_staging()
+    except Exception as exc:
+        if job.status == "cancelled":
+            job.clean_staging()
+            return
+        job.status = "error"
+        job.stage = "Failed"
+        job.error = str(exc)
+        job.clean_staging()
+
+
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -166,8 +275,20 @@ def fetch(req: FetchRequest):
     if not url:
         raise HTTPException(status_code=400, detail="Enter a YouTube or Spotify URL.")
     job = store.create(url)
+    try:
+        clf = source.classify(url)
+    except ValueError:
+        clf = None
+    if clf is not None and clf.is_collection:
+        job.is_playlist = True
+        job.source = clf.source
+        job.collection_type = clf.kind
+        job.status = "resolving"
+        job.stage = f"Loading {_SOURCE_LABELS.get(clf.source, clf.source)} {clf.kind}"
+        threading.Thread(target=_run_resolve_playlist, args=(job.id, url, clf), daemon=True).start()
+        return {"job_id": job.id, "is_playlist": True}
     threading.Thread(target=_run_fetch, args=(job.id, url), daemon=True).start()
-    return {"job_id": job.id}
+    return {"job_id": job.id, "is_playlist": False}
 
 
 def _cleanup_after_cancel(job) -> None:
@@ -220,12 +341,123 @@ def cancel_job(job_id: str, req: CancelRequest | None = None):
     return {"status": "cancelled", "message": note}
 
 
+@app.get("/api/jobs/active")
+def get_active_job():
+    job = store.latest_active()
+    return {"job": job.public_dict() if job else None}
+
+
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
     job = store.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     return job.public_dict()
+
+
+@app.post("/api/jobs/{job_id}/start")
+def start_playlist(job_id: str, req: StartPlaylistRequest | None = None):
+    job = store.get(job_id)
+    if job is None or not job.is_playlist or job.playlist_tracks is None:
+        raise HTTPException(status_code=404, detail="Playlist job not found.")
+    if job.status == "cancelled":
+        raise HTTPException(status_code=400, detail="This playlist was cancelled.")
+    if job.status == "downloading":
+        raise HTTPException(status_code=400, detail="This playlist is already downloading.")
+    if job.status not in ("preview", "paused", "done"):
+        raise HTTPException(status_code=400, detail="This playlist is not ready to download.")
+
+    if req is not None and req.track_indices is not None:
+        wanted = set(req.track_indices)
+        for track in job.playlist_tracks:
+            track.selected = track.available and (track.index in wanted)
+            if not track.selected and track.status == "pending":
+                track.status = "skipped"
+            elif track.selected and track.status == "skipped":
+                track.status = "pending"
+
+    indices = [
+        t.index
+        for t in job.playlist_tracks
+        if t.selected and t.available and t.status not in ("done", "saved")
+    ]
+    if not indices:
+        raise HTTPException(status_code=400, detail="Select at least one available track to download.")
+
+    job.clear_pause()
+    job.consecutive_rate_limits = 0
+    job.error = None
+    job.progress = 0.0
+    job.status = "downloading"
+    job.stage = f"Starting download ({len(indices)} tracks)"
+    threading.Thread(target=_run_playlist_download, args=(job.id, indices), daemon=True).start()
+    return job.public_dict()
+
+
+@app.post("/api/jobs/{job_id}/pause")
+def pause_playlist(job_id: str):
+    job = store.get(job_id)
+    if job is None or not job.is_playlist:
+        raise HTTPException(status_code=404, detail="Playlist job not found.")
+    if job.status == "paused":
+        return {"status": "paused", "job": job.public_dict()}
+    if job.status != "downloading":
+        raise HTTPException(status_code=400, detail="This playlist is not currently downloading.")
+    job.request_pause("Paused by you.")
+    return {"status": "pausing", "job": job.public_dict()}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_playlist(job_id: str, req: ResumePlaylistRequest | None = None):
+    job = store.get(job_id)
+    if job is None or not job.is_playlist or job.playlist_tracks is None:
+        raise HTTPException(status_code=404, detail="Playlist job not found.")
+    if job.status == "downloading":
+        raise HTTPException(status_code=400, detail="This playlist is already downloading.")
+    if job.status not in ("paused", "done"):
+        raise HTTPException(status_code=400, detail="This playlist cannot be resumed right now.")
+
+    retry_failed = bool(req.retry_failed) if req is not None else False
+    if req is not None and req.track_indices is not None:
+        wanted = set(req.track_indices)
+        indices = [
+            t.index
+            for t in job.playlist_tracks
+            if t.index in wanted and t.available and t.status not in ("done", "saved")
+        ]
+    else:
+        allowed_statuses = ("pending", "backoff", "failed") if retry_failed else ("pending", "backoff")
+        indices = [
+            t.index
+            for t in job.playlist_tracks
+            if t.selected and t.available and t.status in allowed_statuses
+        ]
+
+    if not indices:
+        raise HTTPException(status_code=400, detail="No remaining tracks to download.")
+
+    job.clear_pause()
+    job.consecutive_rate_limits = 0
+    job.error = None
+    job.status = "downloading"
+    job.stage = f"Resuming ({len(indices)} remaining)"
+    threading.Thread(target=_run_playlist_download, args=(job.id, indices), daemon=True).start()
+    return job.public_dict()
+
+
+@app.get("/api/jobs/{job_id}/tracks/{index}/cover")
+def get_track_cover(job_id: str, index: int):
+    job = store.get(job_id)
+    if job is None or not job.is_playlist or not job.playlist_tracks:
+        raise HTTPException(status_code=404, detail="Cover art not available.")
+    track = next((t for t in job.playlist_tracks if t.index == index), None)
+    if track is None or not track.mp3_path or not os.path.exists(track.mp3_path):
+        raise HTTPException(status_code=404, detail="Cover art not available.")
+    cover = metadata.read_cover(track.mp3_path)
+    if cover is None:
+        raise HTTPException(status_code=404, detail="Cover art not available.")
+    mime, data = cover
+    return Response(content=data, media_type=mime)
 
 
 @app.get("/api/jobs/{job_id}/cover")
@@ -256,7 +488,7 @@ def get_library_albums(artist: str = Query("")):
 @app.post("/api/jobs/{job_id}/preview")
 def preview(job_id: str, req: SaveRequest):
     job = store.get(job_id)
-    if job is None or job.status != "done":
+    if job is None or job.status not in ("done", "paused", "preview"):
         raise HTTPException(status_code=400, detail="This download is not ready to preview.")
     root = config.MUSIC_LIBRARY_PATH.resolve()
     dest = library.build_path(root, req.model_dump())
@@ -345,19 +577,91 @@ def save_many(job_id: str, req: SaveManyRequest):
 
 
 @app.post("/api/jobs/{job_id}/save_tracks")
-def save_tracks(job_id: str, req: SaveManyRequest):
+def save_tracks(job_id: str, req: SaveTracksRequest):
     job = store.get(job_id)
     if job is None or job.status == "cancelled":
         raise HTTPException(status_code=400, detail="This download was cancelled.")
-    if job.status not in ("done", "save_error"):
+    if job.status not in ("done", "paused", "save_error"):
         raise HTTPException(status_code=400, detail="There is nothing ready to save. Fetch it first.")
     if not req.tracks:
         raise HTTPException(status_code=400, detail="No tracks to save.")
-    if not job.track_paths or len(job.track_paths) != len(req.tracks):
-        raise HTTPException(status_code=400, detail="This download does not have that many tracks. Fetch it again.")
+
     root = config.MUSIC_LIBRARY_PATH.resolve()
     if not root.exists():
         root.mkdir(parents=True, exist_ok=True)
+
+    if job.is_playlist and job.playlist_tracks is not None:
+        by_index = {t.index: t for t in job.playlist_tracks}
+        seen_indices: set[int] = set()
+        target_tracks = []
+        src_paths = []
+        for pos, item in enumerate(req.tracks):
+            if item.index is None:
+                raise HTTPException(status_code=400, detail=f"Track {pos + 1} is missing its playlist index.")
+            if item.index in seen_indices:
+                raise HTTPException(status_code=400, detail=f"Duplicate track index {item.index}.")
+            seen_indices.add(item.index)
+            track = by_index.get(item.index)
+            if track is None:
+                raise HTTPException(status_code=400, detail=f"Track index {item.index} not found.")
+            if track.status != "done" or not track.mp3_path or not os.path.exists(track.mp3_path):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Track '{track.title or item.index}' is not downloaded and ready to save.",
+                )
+            target_tracks.append(track)
+            src_paths.append(track.mp3_path)
+
+        prev_status = job.status
+        job.status = "saving"
+        job.stage = "Saving tracks"
+        try:
+            saved = _save_paths(job, root, src_paths, req.tracks, None, "Download the track again.")
+            for track, saved_item in zip(target_tracks, saved):
+                old_mp3 = track.mp3_path
+                track.status = "saved"
+                track.in_library = True
+                track.library_match = saved_item["relative"]
+                track.mp3_path = None
+                if old_mp3:
+                    track_dir = Path(old_mp3).parent
+                    if track_dir.name.startswith("track_") and track_dir.is_dir():
+                        shutil.rmtree(track_dir, ignore_errors=True)
+
+            remaining_mp3 = next(
+                (t.mp3_path for t in job.playlist_tracks if t.status == "done" and t.mp3_path),
+                None,
+            )
+            job.mp3_path = remaining_mp3
+
+            has_unsaved_done = any(t.status == "done" for t in job.playlist_tracks)
+            has_pending = any(
+                t.selected and t.available and t.status in ("pending", "backoff")
+                for t in job.playlist_tracks
+            )
+            if prev_status == "paused" and (has_pending or has_unsaved_done):
+                job.status = "paused"
+                job.stage = "Paused"
+            elif has_unsaved_done:
+                job.status = "done"
+                job.stage = "Ready"
+            elif has_pending:
+                job.status = "paused"
+                job.stage = "Paused"
+            else:
+                job.status = "saved"
+                job.stage = "Saved"
+                if job.staging_dir and os.path.isdir(job.staging_dir):
+                    shutil.rmtree(job.staging_dir, ignore_errors=True)
+            return {"status": "saved", "tracks": saved, "job": job.public_dict()}
+        except Exception as exc:
+            job.status = "save_error"
+            job.stage = "Save failed"
+            job.error = str(exc)
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    if not job.track_paths or len(job.track_paths) != len(req.tracks):
+        raise HTTPException(status_code=400, detail="This download does not have that many tracks. Fetch it again.")
     job.status = "saving"
     job.stage = "Saving tracks"
     try:
