@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shutil
 import threading
@@ -6,13 +7,43 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import chapters, config, jobs, library, metadata, pacing, source, youtube
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """Serve static assets with Cache-Control: no-cache so browsers revalidate after deploys."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def _asset_version(filename: str) -> str:
+    """Return a short content hash for a static file, or empty string if missing."""
+    asset = STATIC_DIR / filename
+    if not asset.is_file():
+        return ""
+    return hashlib.sha256(asset.read_bytes()).hexdigest()[:10]
+
+
+def _render_index_html() -> str:
+    """Inject content-hash query params into index.html for static CSS/JS."""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for filename in ("style.css", "app.js"):
+        ver = _asset_version(filename)
+        if ver:
+            html = html.replace(f'"/static/{filename}"', f'"/static/{filename}?v={ver}"')
+    return html
+
+
+_INDEX_HTML = _render_index_html()
 
 
 @asynccontextmanager
@@ -255,8 +286,8 @@ def _run_playlist_download(job_id: str, track_indices: list[int]) -> None:
 
 
 @app.get("/")
-def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+def index() -> HTMLResponse:
+    return HTMLResponse(_INDEX_HTML, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/health")
@@ -761,4 +792,4 @@ def save(job_id: str, req: SaveRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
