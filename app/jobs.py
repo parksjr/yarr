@@ -10,6 +10,16 @@ from typing import Optional
 
 logger = logging.getLogger("yarr.jobs")
 
+ACTIVE_JOB_STATUSES = (
+    "queued",
+    "running",
+    "resolving",
+    "preview",
+    "downloading",
+    "paused",
+    "done",
+)
+
 
 class JobAborted(Exception):
     """Raised to unwind a downloader that was told to stop mid-flight.
@@ -30,6 +40,72 @@ class JobCancelled(JobAborted):
 
 
 @dataclass
+class PlaylistTrack:
+    """State and metadata for one track inside a playlist or album job."""
+
+    index: int
+    source_id: str = ""
+    url: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    album_artist: str = ""
+    date: str = ""
+    genre: str = ""
+    track_number: Optional[int] = None
+    duration: Optional[int] = None
+    thumbnail: str = ""
+    available: bool = True
+    unavailable_reason: Optional[str] = None
+    in_library: bool = False
+    library_match: Optional[str] = None
+    selected: bool = True
+    status: str = "pending"
+    error: Optional[str] = None
+    mp3_path: Optional[str] = None
+    metadata: Optional[dict] = None
+    song: Optional[object] = field(default=None, repr=False)
+
+    def default_metadata(self) -> dict:
+        return {
+            "title": self.title,
+            "artist": self.artist,
+            "album_artist": self.album_artist or self.artist,
+            "album": self.album,
+            "date": self.date,
+            "genre": self.genre,
+            "track": self.track_number,
+        }
+
+    def public_dict(self) -> dict:
+        has_audio = bool(self.mp3_path and os.path.exists(self.mp3_path))
+        return {
+            "index": self.index,
+            "source_id": self.source_id,
+            "url": self.url,
+            "title": self.title,
+            "artist": self.artist,
+            "album": self.album,
+            "album_artist": self.album_artist,
+            "date": self.date,
+            "genre": self.genre,
+            "track": self.track_number,
+            "duration": self.duration,
+            "thumbnail": self.thumbnail,
+            "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
+            "in_library": self.in_library,
+            "library_match": self.library_match,
+            "selected": self.selected,
+            "status": self.status,
+            "error": self.error,
+            "has_audio": has_audio,
+            "has_cover": has_audio,
+            "metadata": self.metadata,
+        }
+
+
+@dataclass
 class Job:
     id: str
     url: str
@@ -47,12 +123,30 @@ class Job:
     staging_dir: Optional[str] = None
     mp3_path: Optional[str] = None
     result_path: Optional[str] = None
+    is_playlist: bool = False
+    collection_title: Optional[str] = None
+    collection_type: Optional[str] = None
+    playlist_tracks: Optional[list[PlaylistTrack]] = None
+    pause_reason: Optional[str] = None
+    cooldown_remaining: float = 0.0
+    current_track_index: Optional[int] = None
+    consecutive_rate_limits: int = 0
     created_at: float = field(default_factory=time.time)
-    # Cancellation state. ``cancel_event`` is set by the API and checked by the
-    # downloader's hooks, which is what stops a fetch mid-download; ``abort`` is
-    # an optional downloader-side handle that is called as well (see ``cancel``).
+    # Cancellation and pause state. ``cancel_event`` is set by the API and
+    # checked by the downloader's hooks, which is what stops a fetch
+    # mid-download; ``abort`` is an optional downloader-side handle that is
+    # called as well (see ``cancel``).
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
     abort: Optional[object] = field(default=None, repr=False)
+
+    def request_pause(self, reason: str = "Paused by you.") -> None:
+        self.pause_reason = reason
+        self.pause_event.set()
+
+    def clear_pause(self) -> None:
+        self.pause_event.clear()
+        self.pause_reason = None
 
     def cancel(self) -> None:
         """Ask the running worker to stop.
@@ -85,6 +179,13 @@ class Job:
         self.split_paths = None
         self.mp3_path = None
         self.staging_dir = None
+        self.collection_title = None
+        self.collection_type = None
+        self.playlist_tracks = None
+        self.pause_reason = None
+        self.cooldown_remaining = 0.0
+        self.current_track_index = None
+        self.consecutive_rate_limits = 0
 
     def staging_dir_path(self) -> Optional[str]:
         """The staging directory to clean: the recorded one, or this job's own.
@@ -124,6 +225,34 @@ class Job:
                 path,
             )
 
+    def playlist_summary(self) -> Optional[dict]:
+        if self.playlist_tracks is None:
+            return None
+        counts = {
+            "total": len(self.playlist_tracks),
+            "available": 0,
+            "in_library": 0,
+            "selected": 0,
+            "pending": 0,
+            "downloading": 0,
+            "backoff": 0,
+            "done": 0,
+            "failed": 0,
+            "saved": 0,
+            "skipped": 0,
+            "unavailable": 0,
+        }
+        for track in self.playlist_tracks:
+            if track.available:
+                counts["available"] += 1
+            if track.in_library:
+                counts["in_library"] += 1
+            if track.selected:
+                counts["selected"] += 1
+            if track.status in counts:
+                counts[track.status] += 1
+        return counts
+
     def public_dict(self) -> dict:
         return {
             "id": self.id,
@@ -141,7 +270,26 @@ class Job:
             "multi_track": bool(self.tracks and len(self.tracks) > 1),
             "result_path": self.result_path,
             "has_cover": bool(self.mp3_path and os.path.exists(self.mp3_path)),
-            "cancellable": self.status in ("queued", "running"),
+            "cancellable": self.status in (
+                "queued",
+                "running",
+                "resolving",
+                "preview",
+                "downloading",
+                "paused",
+            ),
+            "is_playlist": self.is_playlist,
+            "collection_title": self.collection_title,
+            "collection_type": self.collection_type,
+            "pause_reason": self.pause_reason,
+            "cooldown_remaining": round(max(0.0, self.cooldown_remaining), 1),
+            "current_track_index": self.current_track_index,
+            "playlist_tracks": (
+                [t.public_dict() for t in self.playlist_tracks]
+                if self.playlist_tracks is not None
+                else None
+            ),
+            "playlist_summary": self.playlist_summary(),
         }
 
 
@@ -161,6 +309,15 @@ class JobStore:
         self._purge()
         with self._lock:
             return self._jobs.get(job_id)
+
+    def latest_active(self) -> Optional[Job]:
+        """Return the newest job in an active/recoverable state, or None."""
+        self._purge()
+        with self._lock:
+            active = [j for j in self._jobs.values() if j.status in ACTIVE_JOB_STATUSES]
+            if not active:
+                return None
+            return max(active, key=lambda j: j.created_at)
 
     def _purge(self) -> None:
         now = time.time()
