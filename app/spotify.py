@@ -20,14 +20,15 @@ import logging
 import shutil
 import threading
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
 from spotdl.download.downloader import Downloader
 from spotdl.utils.search import parse_query
 from spotdl.utils.spotify import SpotifyClient
 
-from app import abort, config
-from app.jobs import Job, JobAborted, JobCancelled
+from app import abort, config, library
+from app.jobs import Job, JobAborted, JobCancelled, PlaylistTrack
 from app.source import FetchResult
 
 logger = logging.getLogger("yarr.spotify")
@@ -249,6 +250,110 @@ def _build_info(songs, tracks, url) -> dict:
     }
 
 
+def _get_spotify_credentials() -> tuple[str, str]:
+    client_id = config.SPOTIFY_CLIENT_ID or SPOTDL_DEFAULT_CLIENT_ID
+    client_secret = config.SPOTIFY_CLIENT_SECRET or SPOTDL_DEFAULT_CLIENT_SECRET
+    if bool(config.SPOTIFY_CLIENT_ID) != bool(config.SPOTIFY_CLIENT_SECRET):
+        logger.warning(
+            "Only one of SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET is set; "
+            "the missing one falls back to spotDL's bundled default and Spotify "
+            "authentication will likely fail."
+        )
+    return client_id, client_secret
+
+
+def _copy_cookies(staging_dir: Path) -> Optional[str]:
+    if not config.YTDLP_COOKIEFILE:
+        return None
+    cookie_path = Path(config.YTDLP_COOKIEFILE)
+    if cookie_path.is_file():
+        cookie_copy = staging_dir / "cookies.txt"
+        shutil.copyfile(cookie_path, cookie_copy)
+        return str(cookie_copy)
+    logger.warning(
+        "YTDLP_COOKIEFILE is set but %s is not a readable file; "
+        "continuing without cookies.",
+        cookie_path,
+    )
+    return None
+
+
+def resolve_collection(
+    job: Job,
+    url: str,
+    library_root: Optional[Path] = None,
+) -> tuple[str, str, list[PlaylistTrack]]:
+    """Resolve Spotify playlist/album metadata without downloading audio."""
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+    client_id, client_secret = _get_spotify_credentials()
+    try:
+        _ensure_spotify_client(client_id, client_secret)
+    except Exception as exc:
+        raise RuntimeError(f"Could not start the Spotify downloader: {exc}") from exc
+
+    try:
+        songs = parse_query(
+            [url],
+            threads=1,
+            playlist_numbering=False,
+            playlist_retain_track_cover=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Could not look up that Spotify URL: {exc}") from exc
+
+    if job.cancel_event.is_set():
+        raise JobCancelled()
+    if not songs:
+        raise RuntimeError(
+            "No tracks were found at that Spotify URL. Check that it is a public "
+            "track, album, or playlist link."
+        )
+
+    songs.sort(key=_sort_key)
+    collection_type = _source_type(url)
+    first = songs[0]
+    collection_title = (
+        str(getattr(first, "list_name", None) or getattr(first, "album_name", None) or "").strip()
+        or ("Spotify Album" if collection_type == "album" else "Spotify Playlist")
+    )
+    index = library.scan_library(library_root or config.MUSIC_LIBRARY_PATH)
+    tracks: list[PlaylistTrack] = []
+    for idx, song in enumerate(songs):
+        meta = _song_metadata(song)
+        artist = meta.get("artist") or ""
+        title = meta.get("title") or ""
+        match = index.find_match(artist, title)
+        raw_duration = getattr(song, "duration", None)
+        try:
+            duration = int(round(float(raw_duration))) if raw_duration is not None else None
+        except (TypeError, ValueError):
+            duration = None
+        tracks.append(
+            PlaylistTrack(
+                index=idx,
+                source_id=str(getattr(song, "song_id", None) or ""),
+                url=str(getattr(song, "url", None) or ""),
+                title=title,
+                artist=artist,
+                album=meta.get("album") or "",
+                album_artist=meta.get("album_artist") or artist,
+                date=meta.get("date") or "",
+                genre=meta.get("genre") or "",
+                track_number=meta.get("track"),
+                duration=duration,
+                thumbnail=str(getattr(song, "cover_url", None) or ""),
+                available=True,
+                in_library=bool(match),
+                library_match=match,
+                selected=not bool(match),
+                status="pending",
+                song=song,
+            )
+        )
+    return collection_title, collection_type, tracks
+
+
 def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192") -> FetchResult:
     staging_dir.mkdir(parents=True, exist_ok=True)
     cancel = abort.armed_abort(job.cancel_event, "spotify fetch aborted")
@@ -269,29 +374,11 @@ def fetch(job: Job, url: str, staging_dir: Path, quality: str = "192") -> FetchR
         "lyrics_providers": [],
     }
 
-    if config.YTDLP_COOKIEFILE:
-        cookie_path = Path(config.YTDLP_COOKIEFILE)
-        if cookie_path.is_file():
-            # spotDL passes this cookie jar to its yt-dlp audio provider, which
-            # can write it back, so work on a writable copy inside staging.
-            cookie_copy = staging_dir / "cookies.txt"
-            shutil.copyfile(cookie_path, cookie_copy)
-            settings["cookie_file"] = str(cookie_copy)
-        else:
-            logger.warning(
-                "YTDLP_COOKIEFILE is set but %s is not a readable file; "
-                "continuing without cookies.",
-                cookie_path,
-            )
+    cookie_file = _copy_cookies(staging_dir)
+    if cookie_file:
+        settings["cookie_file"] = cookie_file
 
-    client_id = config.SPOTIFY_CLIENT_ID or SPOTDL_DEFAULT_CLIENT_ID
-    client_secret = config.SPOTIFY_CLIENT_SECRET or SPOTDL_DEFAULT_CLIENT_SECRET
-    if bool(config.SPOTIFY_CLIENT_ID) != bool(config.SPOTIFY_CLIENT_SECRET):
-        logger.warning(
-            "Only one of SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET is set; "
-            "the missing one falls back to spotDL's bundled default and Spotify "
-            "authentication will likely fail."
-        )
+    client_id, client_secret = _get_spotify_credentials()
 
     try:
         _ensure_spotify_client(client_id, client_secret)
